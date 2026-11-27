@@ -33,6 +33,7 @@ pub(crate) struct Bus {
     _task: Task<()>,
     socket_proxy: SocketProxy<'static>,
     desktop: Arc<OnceLock<ObjectRefOwned>>,
+    published_nodes: PublishedNodes,
 }
 
 impl Bus {
@@ -64,6 +65,7 @@ impl Bus {
             _task,
             socket_proxy,
             desktop: Arc::new(OnceLock::new()),
+            published_nodes: PublishedNodes::default(),
         };
         bus.register_root_node().await?;
         Ok(bus)
@@ -94,6 +96,7 @@ impl Bus {
                 CollectionInterface::new(
                     self.unique_name().to_owned(),
                     CollectionTarget::Root(node.clone()),
+                    Arc::clone(&self.published_nodes),
                 ),
             )
             .await?;
@@ -133,13 +136,15 @@ impl Bus {
     ) -> zbus::Result<()> {
         let path = ObjectId::from(&node).path();
         let bus_name = self.unique_name().to_owned();
-        if new_interfaces.contains(Interface::Accessible) {
+        let registered_accessible = if new_interfaces.contains(Interface::Accessible) {
             self.register_interface(
                 &path,
                 NodeAccessibleInterface::new(bus_name.clone(), node.clone()),
             )
-            .await?;
-        }
+            .await?
+        } else {
+            false
+        };
         if new_interfaces.contains(Interface::Action) {
             self.register_interface(&path, ActionInterface::new(node.clone()))
                 .await?;
@@ -147,7 +152,11 @@ impl Bus {
         if new_interfaces.contains(Interface::Collection) {
             self.register_interface(
                 &path,
-                CollectionInterface::new(bus_name.clone(), CollectionTarget::Node(node.clone())),
+                CollectionInterface::new(
+                    bus_name.clone(),
+                    CollectionTarget::Node(node.clone()),
+                    Arc::clone(&self.published_nodes),
+                ),
             )
             .await?;
         }
@@ -193,6 +202,15 @@ impl Bus {
                 .await?;
         }
 
+        // Tree updates run ahead of this queue. Collection can return an
+        // object only after the bus has finished registering its interfaces.
+        if registered_accessible {
+            self.published_nodes
+                .write()
+                .unwrap()
+                .insert((node.adapter_id(), node.id()));
+        }
+
         Ok(())
     }
 
@@ -218,6 +236,14 @@ impl Bus {
             node: node_id,
         }
         .path();
+        if old_interfaces.contains(Interface::Accessible)
+            || old_interfaces.contains(Interface::Collection)
+        {
+            self.published_nodes
+                .write()
+                .unwrap()
+                .remove(&(adapter_id, node_id));
+        }
         if old_interfaces.contains(Interface::Accessible) {
             self.unregister_interface::<NodeAccessibleInterface>(&path)
                 .await?;
@@ -541,5 +567,228 @@ where
         Ok(result) => Ok(f(result)),
         Err(error) if zbus_error_is_unrecoverable(&error) => Err(error),
         Err(_) => Ok(default),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use accesskit::{
+        ActionHandler, ActionRequest, Node, NodeId, Role, TreeId, TreeInfo, TreeUpdate,
+    };
+    use accesskit_atspi_common::{
+        Adapter, AdapterCallback, AppContext, CollectionMatchRule, Event, WindowBounds,
+    };
+    use atspi::{MatchType, Role as AtspiRole, SortOrder};
+    use futures_lite::future::zip;
+    use zbus::{Proxy, zvariant::OwnedObjectPath};
+
+    struct NoOp;
+
+    impl AdapterCallback for NoOp {
+        fn register_interfaces(&self, _: &Adapter, _: FullNodeId, _: InterfaceSet) {}
+        fn unregister_interfaces(&self, _: &Adapter, _: FullNodeId, _: InterfaceSet) {}
+        fn emit_event(&self, _: &Adapter, _: Event) {}
+    }
+
+    impl ActionHandler for NoOp {
+        fn do_action(&mut self, _: ActionRequest) {}
+    }
+
+    fn window(children: Vec<NodeId>) -> (NodeId, Node) {
+        let mut window = Node::new(Role::Window);
+        window.set_children(children);
+        (NodeId(0), window)
+    }
+
+    async fn matches(proxy: &Proxy<'_>, count: i32) -> Vec<(String, OwnedObjectPath)> {
+        let role = AtspiRole::Heading as usize;
+        let mut roles = vec![0; role / 32 + 1];
+        roles[role / 32] = 1 << (role % 32);
+        let rule = CollectionMatchRule {
+            roles,
+            roles_match: MatchType::Any,
+            ..Default::default()
+        };
+        proxy
+            .call("GetMatches", &(rule, SortOrder::Canonical, count, true))
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires a D-Bus session (run with dbus-run-session)"]
+    fn collection_during_node_publication() {
+        crate::util::block_on(check_collection_during_node_publication());
+    }
+
+    async fn check_collection_during_node_publication() {
+        let conn = Connection::session().await.unwrap();
+        let bus = Bus {
+            socket_proxy: SocketProxy::new(&conn).await.unwrap(),
+            conn,
+            _task: Executor::new().spawn(std::future::pending(), "unused_test_task"),
+            desktop: Arc::default(),
+            published_nodes: PublishedNodes::default(),
+        };
+        let app = AppContext::new(None);
+        let mut adapter = Adapter::new(
+            &app,
+            NoOp,
+            TreeUpdate {
+                nodes: vec![
+                    window(vec![NodeId(1)]),
+                    (NodeId(1), Node::new(Role::Heading)),
+                ],
+                tree: Some(TreeInfo::new(NodeId(0))),
+                tree_id: TreeId::ROOT,
+                focus: NodeId(0),
+            },
+            true,
+            WindowBounds::default(),
+            NoOp,
+        );
+
+        let root = adapter.platform_node(adapter.root_id());
+        let stable = adapter.platform_node(root.child_at_index(0).unwrap().unwrap());
+        let target_path = ObjectId::from(&root).path();
+        let stable_path = ObjectId::from(&stable).path();
+        bus.register_interfaces(root.clone(), root.interfaces().unwrap())
+            .await
+            .unwrap();
+        bus.register_interfaces(stable.clone(), stable.interfaces().unwrap())
+            .await
+            .unwrap();
+        let app_path = ObjectId::Root.path();
+        bus.register_interface(
+            &app_path,
+            CollectionInterface::new(
+                bus.unique_name().clone(),
+                CollectionTarget::Root(adapter.platform_root()),
+                Arc::clone(&bus.published_nodes),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let client = Connection::session().await.unwrap();
+        let service_name = bus.unique_name().as_str();
+        let window_proxy = Proxy::new(
+            &client,
+            service_name,
+            target_path.as_str(),
+            "org.a11y.atspi.Collection",
+        )
+        .await
+        .unwrap();
+        let application = Proxy::new(
+            &client,
+            service_name,
+            app_path.as_str(),
+            "org.a11y.atspi.Collection",
+        )
+        .await
+        .unwrap();
+        let stable_ref = (service_name.to_owned(), stable_path);
+
+        for _ in 0..4 {
+            // Reuse IDs to catch publication entries left behind after removal.
+            let mut children: Vec<_> = (2..34).map(NodeId).collect();
+            let mut nodes: Vec<_> = children
+                .iter()
+                .map(|&id| (id, Node::new(Role::Heading)))
+                .collect();
+            children.push(NodeId(1));
+            nodes.push(window(children));
+            adapter.update(TreeUpdate {
+                nodes,
+                tree: None,
+                tree_id: TreeId::ROOT,
+                focus: NodeId(0),
+            });
+
+            let added: Vec<_> = (0..32)
+                .map(|i| adapter.platform_node(root.child_at_index(i).unwrap().unwrap()))
+                .collect();
+            let added_paths: Vec<_> = added
+                .iter()
+                .map(|node| ObjectId::from(node).path())
+                .collect();
+
+            // The producer has committed the update. Hold back its queued D-Bus
+            // registrations to make the otherwise timing-dependent gap reproducible.
+            for proxy in [&window_proxy, &application] {
+                for count in [0, 1] {
+                    assert_eq!(
+                        matches(proxy, count).await,
+                        std::slice::from_ref(&stable_ref)
+                    );
+                }
+            }
+
+            let register = async {
+                for node in &added {
+                    bus.register_interfaces(node.clone(), node.interfaces().unwrap())
+                        .await
+                        .unwrap();
+                    futures_lite::future::yield_now().await;
+                }
+            };
+            let query = async {
+                for _ in 0..8 {
+                    for proxy in [&window_proxy, &application] {
+                        let results = matches(proxy, 0).await;
+                        assert_eq!(results.last(), Some(&stable_ref));
+                        for (name, path) in results {
+                            // This batch stays in the tree until all probes finish.
+                            // An unusable address here cannot be a subsequent removal.
+                            let accessible = Proxy::new(
+                                &client,
+                                name.as_str(),
+                                path.as_str(),
+                                "org.a11y.atspi.Accessible",
+                            )
+                            .await
+                            .unwrap();
+                            assert_eq!(
+                                accessible
+                                    .call::<_, _, AtspiRole>("GetRole", &())
+                                    .await
+                                    .unwrap(),
+                                AtspiRole::Heading
+                            );
+                        }
+                    }
+                }
+            };
+            zip(register, query).await;
+            let expected: Vec<_> = added_paths
+                .into_iter()
+                .map(|path| (service_name.to_owned(), path))
+                .chain(std::iter::once(stable_ref.clone()))
+                .collect();
+            assert_eq!(matches(&window_proxy, 0).await, expected);
+            assert_eq!(matches(&application, 1).await, expected[..1]);
+
+            adapter.update(TreeUpdate {
+                nodes: vec![window(vec![NodeId(1)])],
+                tree: None,
+                tree_id: TreeId::ROOT,
+                focus: NodeId(0),
+            });
+            assert_eq!(
+                matches(&window_proxy, 0).await,
+                std::slice::from_ref(&stable_ref)
+            );
+            for node in added {
+                bus.unregister_interfaces(
+                    node.adapter_id(),
+                    node.id(),
+                    InterfaceSet::new(Interface::Accessible | Interface::Collection),
+                )
+                .await
+                .unwrap();
+            }
+        }
     }
 }

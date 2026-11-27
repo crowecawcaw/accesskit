@@ -370,9 +370,21 @@ impl PlatformNode {
     }
 
     pub fn collection_matches(&self, query: &CollectionQuery) -> Result<Vec<FullNodeId>> {
+        self.collection_matches_where(query, |_| true)
+    }
+
+    /// Return matching descendants accepted by `is_available`, up to the query limit.
+    pub fn collection_matches_where(
+        &self,
+        query: &CollectionQuery,
+        is_available: impl Fn(FullNodeId) -> bool,
+    ) -> Result<Vec<FullNodeId>> {
         self.resolve_with_context(|node, tree, _| {
             let mut matches = Vec::new();
             query.visit(node, false, tree.state().focus_id().is_some(), |id| {
+                if !is_available(id) {
+                    return false;
+                }
                 matches.push(id);
                 matches.len() == query.limit
             });
@@ -383,6 +395,15 @@ impl PlatformNode {
 
 impl PlatformRoot {
     pub fn collection_matches(&self, query: &CollectionQuery) -> Result<Vec<(usize, FullNodeId)>> {
+        self.collection_matches_where(query, |_, _| true)
+    }
+
+    /// Return matching descendants accepted by `is_available`, up to the query limit.
+    pub fn collection_matches_where(
+        &self,
+        query: &CollectionQuery,
+        is_available: impl Fn(usize, FullNodeId) -> bool,
+    ) -> Result<Vec<(usize, FullNodeId)>> {
         // Release the application lock before taking tree locks. Each adapter
         // is visited under its own read lock for a consistent local snapshot.
         let adapters = self.resolve_app_context(|context| Ok(context.adapters.clone()))?;
@@ -396,6 +417,9 @@ impl PlatformRoot {
             let tree = context.read_tree();
             let state = tree.state();
             query.visit(state.root(), true, state.focus_id().is_some(), |id| {
+                if !is_available(adapter_id, id) {
+                    return false;
+                }
                 matches.push((adapter_id, id));
                 matches.len() == query.limit
             });

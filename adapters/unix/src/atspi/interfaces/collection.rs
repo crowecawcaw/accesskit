@@ -3,16 +3,26 @@
 // the LICENSE-APACHE file) or the MIT license (found in
 // the LICENSE-MIT file), at your option.
 
-use accesskit_atspi_common::{CollectionMatchRule, CollectionQuery, PlatformNode, PlatformRoot};
+use std::{
+    collections::HashSet,
+    sync::{Arc, RwLock},
+};
+
+use accesskit_atspi_common::{
+    CollectionMatchRule, CollectionQuery, FullNodeId, PlatformNode, PlatformRoot,
+};
 use atspi::SortOrder;
 use zbus::{fdo, interface, names::OwnedUniqueName};
 
 use super::map_root_error;
 use crate::atspi::{ObjectId, OwnedObjectAddress};
 
+pub(crate) type PublishedNodes = Arc<RwLock<HashSet<(usize, FullNodeId)>>>;
+
 pub(crate) struct CollectionInterface {
     bus_name: OwnedUniqueName,
     target: CollectionTarget,
+    published_nodes: PublishedNodes,
 }
 
 pub(crate) enum CollectionTarget {
@@ -21,8 +31,16 @@ pub(crate) enum CollectionTarget {
 }
 
 impl CollectionInterface {
-    pub fn new(bus_name: OwnedUniqueName, target: CollectionTarget) -> Self {
-        Self { bus_name, target }
+    pub fn new(
+        bus_name: OwnedUniqueName,
+        target: CollectionTarget,
+        published_nodes: PublishedNodes,
+    ) -> Self {
+        Self {
+            bus_name,
+            target,
+            published_nodes,
+        }
     }
 }
 
@@ -45,15 +63,17 @@ impl CollectionInterface {
         let query = CollectionQuery::new(rule, sortby, count, traverse)
             .map_err(|error| fdo::Error::InvalidArgs(error.into()))?;
         let address = |adapter, node| ObjectId::Node { adapter, node }.to_address(&self.bus_name);
+        let published = self.published_nodes.read().unwrap();
+        let is_available = |adapter, node| published.contains(&(adapter, node));
         match &self.target {
             CollectionTarget::Node(node) => Ok(node
-                .collection_matches(&query)
+                .collection_matches_where(&query, |id| is_available(node.adapter_id(), id))
                 .map_err(|error| crate::util::map_error_from_node(node, error))?
                 .into_iter()
                 .map(|id| address(node.adapter_id(), id))
                 .collect()),
             CollectionTarget::Root(root) => Ok(root
-                .collection_matches(&query)
+                .collection_matches_where(&query, is_available)
                 .map_err(map_root_error)?
                 .into_iter()
                 .map(|(adapter, id)| address(adapter, id))
@@ -165,6 +185,10 @@ mod tests {
         );
         let root = adapter.platform_node(adapter.root_id());
         let heading = root.child_at_index(1).unwrap().unwrap();
+        let published = Arc::new(RwLock::new(HashSet::from([
+            (root.adapter_id(), root.id()),
+            (root.adapter_id(), heading),
+        ])));
         let service = Connection::session().await.unwrap();
         let bus_name = service.unique_name().unwrap().to_owned();
         let path = ObjectId::from(&root).path();
@@ -172,7 +196,11 @@ mod tests {
             .object_server()
             .at(
                 path.as_str(),
-                CollectionInterface::new(bus_name.clone(), CollectionTarget::Node(root.clone())),
+                CollectionInterface::new(
+                    bus_name.clone(),
+                    CollectionTarget::Node(root.clone()),
+                    Arc::clone(&published),
+                ),
             )
             .await
             .unwrap();
@@ -183,6 +211,7 @@ mod tests {
                 CollectionInterface::new(
                     bus_name.clone(),
                     CollectionTarget::Root(adapter.platform_root()),
+                    published,
                 ),
             )
             .await
