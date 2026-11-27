@@ -89,6 +89,15 @@ impl Bus {
                 .await?;
             let _ = self.desktop.set(desktop);
 
+            self.register_interface(
+                &path,
+                CollectionInterface::new(
+                    self.unique_name().to_owned(),
+                    CollectionTarget::Root(node.clone()),
+                ),
+            )
+            .await?;
+
             self.conn
                 .object_server()
                 .at(
@@ -134,6 +143,13 @@ impl Bus {
         if new_interfaces.contains(Interface::Action) {
             self.register_interface(&path, ActionInterface::new(node.clone()))
                 .await?;
+        }
+        if new_interfaces.contains(Interface::Collection) {
+            self.register_interface(
+                &path,
+                CollectionInterface::new(bus_name.clone(), CollectionTarget::Node(node.clone())),
+            )
+            .await?;
         }
         if new_interfaces.contains(Interface::Component) {
             self.register_interface(
@@ -208,6 +224,10 @@ impl Bus {
         }
         if old_interfaces.contains(Interface::Action) {
             self.unregister_interface::<ActionInterface>(&path).await?;
+        }
+        if old_interfaces.contains(Interface::Collection) {
+            self.unregister_interface::<CollectionInterface>(&path)
+                .await?;
         }
         if old_interfaces.contains(Interface::Component) {
             self.unregister_interface::<ComponentInterface>(&path)

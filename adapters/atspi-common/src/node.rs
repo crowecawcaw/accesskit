@@ -414,7 +414,7 @@ impl NodeWrapper<'_> {
         self.0.braille_role_description()
     }
 
-    fn attributes(&self) -> HashMap<&'static str, String> {
+    pub(crate) fn attributes(&self) -> HashMap<&'static str, String> {
         let mut attributes = HashMap::new();
         if let Some(placeholder) = self.placeholder() {
             attributes.insert("placeholder-text", placeholder.to_string());
@@ -482,7 +482,7 @@ impl NodeWrapper<'_> {
     }
 
     pub(crate) fn interfaces(&self) -> InterfaceSet {
-        let mut interfaces = InterfaceSet::new(Interface::Accessible);
+        let mut interfaces = InterfaceSet::new(Interface::Accessible | Interface::Collection);
         if self.supports_action() {
             interfaces.insert(Interface::Action);
         }
@@ -752,7 +752,7 @@ impl PlatformNode {
         f(&tree, &context)
     }
 
-    fn resolve_with_context<F, T>(&self, f: F) -> Result<T>
+    pub(crate) fn resolve_with_context<F, T>(&self, f: F) -> Result<T>
     where
         for<'a> F: FnOnce(NodeRef<'a>, &'a Tree, &Context) -> Result<T>,
     {
@@ -1813,7 +1813,7 @@ impl PlatformRoot {
         }
     }
 
-    fn resolve_app_context<F, T>(&self, f: F) -> Result<T>
+    pub(crate) fn resolve_app_context<F, T>(&self, f: F) -> Result<T>
     where
         for<'a> F: FnOnce(RwLockReadGuard<'a, AppContext>) -> Result<T>,
     {
@@ -1840,7 +1840,7 @@ impl PlatformRoot {
     }
 
     pub fn interfaces(&self) -> InterfaceSet {
-        InterfaceSet::new(Interface::Accessible | Interface::Application)
+        InterfaceSet::new(Interface::Accessible | Interface::Application | Interface::Collection)
     }
 
     pub fn role(&self) -> AtspiRole {
