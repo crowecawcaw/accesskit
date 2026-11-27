@@ -28,6 +28,8 @@ impl CollectionInterface {
 
 #[interface(name = "org.a11y.atspi.Collection")]
 impl CollectionInterface {
+    // Expose GetMatches for structural navigation. The other Collection
+    // methods are intentionally omitted from introspection.
     #[zbus(property, name = "version")]
     fn version(&self) -> u32 {
         1
@@ -229,5 +231,32 @@ mod tests {
             .await
             .unwrap();
         assert!(direct.is_empty());
+
+        for (sort, count) in [(0u32, 0i32), (2, 0), (3, 0), (5, 0), (6, 0), (1, -1)] {
+            let error = proxy
+                .call_method("GetMatches", &(wire_rule(), sort, count, true))
+                .await
+                .unwrap_err();
+            assert!(matches!(error, zbus::Error::MethodError(name, ..)
+                if name.as_str() == "org.freedesktop.DBus.Error.InvalidArgs"));
+        }
+        let mut unknown_mode = wire_rule();
+        unknown_mode.5 = 99;
+        for call in [
+            proxy
+                .call_method("GetMatches", &(unknown_mode, 1u32, 0i32, true))
+                .await,
+            proxy
+                .call_method("GetMatches", &(wire_rule(), 99u32, 0i32, true))
+                .await,
+            proxy.call_method("GetMatches", &()).await,
+        ] {
+            assert!(matches!(call, Err(zbus::Error::MethodError(..))));
+        }
+        for method in ["GetActiveDescendant", "GetMatchesFrom", "GetMatchesTo"] {
+            let result = proxy.call_method(method, &()).await;
+            assert!(matches!(result, Err(zbus::Error::MethodError(name, ..))
+                if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod"));
+        }
     }
 }

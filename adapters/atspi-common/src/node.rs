@@ -428,6 +428,10 @@ impl NodeWrapper<'_> {
         if let Some(html_id) = self.html_id() {
             attributes.insert("id", html_id.to_string());
         }
+        // AT-SPI clients such as Orca use the one-based ARIA level in queries.
+        if let Some(level) = self.0.level().and_then(|level| level.checked_add(1)) {
+            attributes.insert("level", level.to_string());
+        }
         if let Some(label) = self.braille_label() {
             attributes.insert("braillelabel", label.to_string());
         }
@@ -523,18 +527,18 @@ impl NodeWrapper<'_> {
     }
 
     fn n_actions(&self) -> i32 {
-        if self.0.is_clickable(&filter) { 1 } else { 0 }
+        i32::from(self.supports_action())
+    }
+
+    pub(crate) fn default_action_name(&self) -> Option<&'static str> {
+        self.supports_action().then_some("click")
     }
 
     fn get_action_name(&self, index: i32) -> String {
         if index != 0 {
             return String::new();
         }
-        String::from(if self.0.is_clickable(&filter) {
-            "click"
-        } else {
-            ""
-        })
+        self.default_action_name().unwrap_or_default().into()
     }
 
     fn raw_bounds_and_transform(&self) -> (Option<Rect>, Affine) {

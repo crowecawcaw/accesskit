@@ -17,7 +17,7 @@ use crate::{
 };
 use accesskit::{ActionHandler, Role, TreeUpdate};
 use accesskit_consumer::{FilterResult, FullNodeId, NodeRef, Tree, TreeChangeHandler, TreeState};
-use atspi_common::{InterfaceSet, Politeness, State};
+use atspi_common::{Interface, InterfaceSet, Politeness, State};
 use std::fmt::{Debug, Formatter};
 use std::{
     collections::HashSet,
@@ -608,12 +608,20 @@ fn root_window(current_state: &TreeState) -> Option<NodeRef<'_>> {
 
 impl Drop for Adapter {
     fn drop(&mut self) {
-        let root_id = self.context.read_tree().state().root_id();
-        self.window_destroyed(root_id);
-        // Note: We deliberately do the following here, not in a Drop
-        // implementation on context, because AppContext owns a second
-        // strong reference to Context, and we need that to be released.
+        // AppContext holds a second strong reference to Context. Remove the
+        // adapter from the application before announcing its departing objects.
         self.context.write_app_context().remove_adapter(self.id);
+        let root_id = self.root_id();
+        self.window_destroyed(root_id);
+        let descendants = self
+            .platform_node(root_id)
+            .reverse_collection_descendants()
+            .unwrap_or_default();
+        for id in descendants.into_iter().chain(std::iter::once(root_id)) {
+            self.emit_object_event(id, ObjectEvent::StateChanged(State::Defunct, true));
+            self.emit_cache_removed(id);
+            self.unregister_interfaces(id, Interface::Collection.into());
+        }
     }
 }
 
@@ -694,6 +702,36 @@ mod tests {
             tree_id: TreeId::ROOT,
             focus: NodeId(0),
         }
+    }
+
+    #[test]
+    fn dropping_adapter_unregisters_collection_interfaces() {
+        struct RegistrationCallback(Arc<Mutex<Vec<FullNodeId>>>);
+
+        impl AdapterCallback for RegistrationCallback {
+            fn register_interfaces(&self, _: &Adapter, _: FullNodeId, _: InterfaceSet) {}
+            fn unregister_interfaces(&self, _: &Adapter, id: FullNodeId, interfaces: InterfaceSet) {
+                assert!(interfaces.contains(atspi_common::Interface::Collection));
+                self.0.lock().unwrap().push(id);
+            }
+            fn emit_event(&self, _: &Adapter, _: Event) {}
+        }
+
+        let app = AppContext::new(None);
+        let ids = Arc::new(Mutex::new(Vec::new()));
+        let adapter = Adapter::new(
+            &app,
+            RegistrationCallback(ids.clone()),
+            initial_tree(),
+            false,
+            WindowBounds::default(),
+            NoOpActionHandler,
+        );
+        let root_id = adapter.root_id();
+        let root = adapter.platform_node(root_id);
+        let child = root.child_at_index(0).unwrap().unwrap();
+        drop(adapter);
+        assert_eq!(*ids.lock().unwrap(), [child, root_id]);
     }
 
     #[test]

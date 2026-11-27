@@ -8,3 +8,10 @@ While this crate's API is purely blocking, it internally spawns asynchronous tas
 
 - If you use tokio, make sure to enable the `tokio` feature of this crate.
 - If you use another async runtime or if you don't use one at all, the default feature will suit your needs.
+
+
+## AT-SPI Collection
+
+The Unix adapter exposes `Collection.GetMatches` for structural navigation. Queries search the accessible subtree, including grafted AccessKit trees. Queries on the application root cover its adapter windows. Other AT-SPI services own and query their own trees.
+
+Canonical order visits each accessible before its descendants. Reverse canonical order visits the same sequence in reverse, including when the caller sets a result limit. `traverse=false` restricts the search to direct accessible children. The other Collection methods are absent from D-Bus introspection.

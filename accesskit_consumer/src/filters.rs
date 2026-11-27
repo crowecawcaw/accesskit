@@ -56,10 +56,26 @@ pub fn common_filter(node: &NodeRef) -> FilterResult {
         return result;
     }
 
-    if let Some(parent) = node.parent() {
-        if common_filter(&parent) == FilterResult::ExcludeSubtree {
-            return FilterResult::ExcludeSubtree;
-        }
+    common_filter_after_base(
+        node,
+        node.parent()
+            .map_or(FilterResult::Include, |parent| common_filter(&parent)),
+    )
+}
+
+/// Apply the common filter when walking a tree with the parent's result already available.
+///
+/// Pass the immediate parent's common filter result, or `Include` for the root.
+pub fn common_filter_with_parent_result(
+    node: &NodeRef,
+    parent_result: FilterResult,
+) -> FilterResult {
+    common_filter_base(node).unwrap_or_else(|| common_filter_after_base(node, parent_result))
+}
+
+fn common_filter_after_base(node: &NodeRef, parent_result: FilterResult) -> FilterResult {
+    if parent_result == FilterResult::ExcludeSubtree {
+        return FilterResult::ExcludeSubtree;
     }
 
     if let Some(parent) = node.filtered_parent(&common_filter_without_parent_checks) {
@@ -105,15 +121,20 @@ mod tests {
 
     use super::{
         FilterResult::{self, *},
-        common_filter, common_filter_with_root_exception,
+        common_filter, common_filter_with_parent_result, common_filter_with_root_exception,
     };
     use crate::tests::nid;
 
     #[track_caller]
     fn assert_filter_result(expected: FilterResult, tree: &crate::Tree, id: NodeId) {
+        let node = tree.state().node_by_id(nid(id)).unwrap();
+        assert_eq!(expected, common_filter(&node));
+        let parent_result = node
+            .parent()
+            .map_or(Include, |parent| common_filter(&parent));
         assert_eq!(
             expected,
-            common_filter(&tree.state().node_by_id(nid(id)).unwrap())
+            common_filter_with_parent_result(&node, parent_result)
         );
     }
 

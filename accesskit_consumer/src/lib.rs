@@ -14,7 +14,10 @@ pub(crate) mod node;
 pub use node::{FullNodeId, NodeRef};
 
 pub(crate) mod filters;
-pub use filters::{FilterResult, common_filter, common_filter_with_root_exception};
+pub use filters::{
+    FilterResult, common_filter, common_filter_with_parent_result,
+    common_filter_with_root_exception,
+};
 
 pub(crate) mod iterators;
 

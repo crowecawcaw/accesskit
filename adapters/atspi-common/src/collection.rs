@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use accesskit_consumer::{FullNodeId, NodeRef};
+use accesskit_consumer::{FilterResult, FullNodeId, NodeRef, common_filter_with_parent_result};
 use atspi_common::{Interface, InterfaceSet, MatchType, SortOrder};
 use serde::{Deserialize, Serialize};
 use zvariant::Type;
@@ -99,8 +99,55 @@ fn matches_bits(
     )
 }
 
+enum InterfaceCriterion {
+    Interface(Interface),
+    Action(String),
+    Unknown,
+}
+
+impl InterfaceCriterion {
+    fn parse(name: &str) -> Self {
+        let name = name.strip_prefix("org.a11y.atspi.").unwrap_or(name);
+        if let Some((kind, action)) = name.split_once('(') {
+            if kind.eq_ignore_ascii_case("Action") {
+                if let Some(action) = action.strip_suffix(')') {
+                    return Self::Action(action.to_owned());
+                }
+            }
+            return Self::Unknown;
+        }
+        interface_from_name(name).map_or(Self::Unknown, Self::Interface)
+    }
+
+    fn matches(&self, node: &NodeWrapper<'_>, actual: InterfaceSet) -> bool {
+        match self {
+            Self::Interface(interface) => actual.contains(*interface),
+            Self::Action(name) => node
+                .default_action_name()
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(name)),
+            Self::Unknown => false,
+        }
+    }
+}
+
+// The ATK bridge and Orca use colons to encode multiple criteria for the
+// same attribute name. Backslash quotes the following character.
+fn attribute_values(value: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut current = String::new();
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            ':' => values.push(std::mem::take(&mut current)),
+            '\\' => current.push(chars.next().unwrap_or(ch)),
+            _ => current.push(ch),
+        }
+    }
+    values.push(current);
+    values
+}
+
 fn interface_from_name(name: &str) -> Option<Interface> {
-    let name = name.strip_prefix("org.a11y.atspi.").unwrap_or(name);
     // Collection rules also accept short names, as used by libatspi clients.
     [
         ("Accessible", Interface::Accessible),
@@ -123,7 +170,8 @@ fn interface_from_name(name: &str) -> Option<Interface> {
 /// A validated GetMatches query, evaluated against the exposed AT-SPI tree.
 pub struct CollectionQuery {
     rule: CollectionMatchRule,
-    interfaces: Vec<Option<Interface>>,
+    interfaces: Vec<InterfaceCriterion>,
+    attributes: Vec<(String, String)>,
     reverse: bool,
     limit: usize,
     traverse: bool,
@@ -131,7 +179,7 @@ pub struct CollectionQuery {
 
 impl CollectionQuery {
     pub fn new(
-        rule: CollectionMatchRule,
+        mut rule: CollectionMatchRule,
         sort: SortOrder,
         count: i32,
         traverse: bool,
@@ -145,10 +193,27 @@ impl CollectionQuery {
         let interfaces = rule
             .interfaces
             .iter()
-            .map(|name| interface_from_name(name))
+            .map(|name| InterfaceCriterion::parse(name))
             .collect();
+        let attributes = std::mem::take(&mut rule.attributes)
+            .into_iter()
+            .flat_map(|(name, values)| {
+                attribute_values(&values)
+                    .into_iter()
+                    .map(move |value| (name.clone(), value))
+            })
+            .collect();
+        for words in [&mut rule.roles, &mut rule.states] {
+            words.truncate(
+                words
+                    .iter()
+                    .rposition(|word| *word != 0)
+                    .map_or(0, |index| index + 1),
+            );
+        }
         Ok(Self {
             rule,
+            attributes,
             interfaces,
             reverse,
             limit,
@@ -159,14 +224,18 @@ impl CollectionQuery {
     fn matches(&self, node: NodeRef<'_>, window_focused: bool) -> bool {
         let node = NodeWrapper(&node);
         let rule = &self.rule;
-        let role = node.role() as usize;
-        let roles_match = matches_bits(rule.roles_match, &rule.roles, false, |index| {
-            if index == role / 32 {
-                1 << (role % 32)
-            } else {
-                0
-            }
-        });
+        let roles_match = if rule.roles.is_empty() {
+            rule.roles_match != MatchType::Empty
+        } else {
+            let role = node.role() as usize;
+            matches_bits(rule.roles_match, &rule.roles, false, |index| {
+                if index == role / 32 {
+                    1 << (role % 32)
+                } else {
+                    0
+                }
+            })
+        };
         (roles_match
             && self.states_match(&node, window_focused)
             && self.interfaces_match(&node)
@@ -177,7 +246,7 @@ impl CollectionQuery {
     fn states_match(&self, node: &NodeWrapper<'_>, window_focused: bool) -> bool {
         let rule = &self.rule;
         if rule.states_match == MatchType::Invalid
-            || (rule.states_match != MatchType::Empty && rule.states.iter().all(|word| *word == 0))
+            || (rule.states_match != MatchType::Empty && rule.states.is_empty())
         {
             return true;
         }
@@ -198,7 +267,7 @@ impl CollectionQuery {
         let mode = self.rule.interfaces_match;
         if self.interfaces.is_empty() {
             // Every exposed node implements Accessible.
-            return mode != MatchType::Empty;
+            return !matches!(mode, MatchType::Any | MatchType::Empty);
         }
         if mode == MatchType::Invalid {
             return true;
@@ -209,14 +278,14 @@ impl CollectionQuery {
             false,
             self.interfaces
                 .iter()
-                .map(|iface| iface.is_some_and(|iface| actual.contains(iface))),
+                .map(|iface| iface.matches(node, actual)),
         )
     }
 
     fn attributes_match(&self, node: &NodeWrapper<'_>) -> bool {
         let rule = &self.rule;
         if rule.attributes_match == MatchType::Invalid
-            || (rule.attributes_match != MatchType::Empty && rule.attributes.is_empty())
+            || (rule.attributes_match != MatchType::Empty && self.attributes.is_empty())
         {
             return true;
         }
@@ -224,7 +293,7 @@ impl CollectionQuery {
         matches_items(
             rule.attributes_match,
             actual.is_empty(),
-            rule.attributes.iter().map(|(key, value)| {
+            self.attributes.iter().map(|(key, value)| {
                 actual.iter().any(|(name, actual_value)| {
                     name.eq_ignore_ascii_case(key) && actual_value.eq_ignore_ascii_case(value)
                 })
@@ -232,50 +301,55 @@ impl CollectionQuery {
         )
     }
 
-    // Use the same filtered children as Accessible.GetChildren. This also follows
-    // grafts from other producers already attached to the consumer tree.
-    // Objects owned by a different AT-SPI service are outside this tree.
-    // Reverse canonical order visits each subtree's children before its root.
-    fn visit<'a>(
+    // Reuse the Accessible.GetChildren filter, carrying its result down the
+    // tree. Grafts participate through NodeRef::children. Objects owned by
+    // a different AT-SPI service are outside this tree.
+    fn visit(
         &self,
-        roots: impl DoubleEndedIterator<Item = NodeRef<'a>>,
+        root: NodeRef<'_>,
+        include_root: bool,
         window_focused: bool,
         mut found: impl FnMut(FullNodeId) -> bool,
     ) {
-        let mut roots = roots;
-        while let Some(root) = if self.reverse {
-            roots.next_back()
-        } else {
-            roots.next()
-        } {
-            if (!self.reverse || !self.traverse)
-                && self.matches(root, window_focused)
-                && found(root.id())
-            {
-                return;
-            }
-            if !self.traverse {
+        let mut emit = |node: NodeRef<'_>| self.matches(node, window_focused) && found(node.id());
+        let defer = self.reverse && self.traverse;
+        if include_root && !defer && (emit(root) || !self.traverse) {
+            return;
+        }
+
+        // Each frame retains the child iterator so a limited query need only
+        // visit the part of the tree required by its sort order.
+        let mut stack = vec![(
+            root.children(),
+            filter(&root),
+            (include_root && defer).then_some(root),
+        )];
+        while let Some((children, parent_result, deferred)) = stack.last_mut() {
+            let child = if self.reverse {
+                children.next_back()
+            } else {
+                children.next()
+            };
+            let Some(child) = child else {
+                // Reverse canonical order visits children before their parent.
+                if deferred.take().is_some_and(&mut emit) {
+                    return;
+                }
+                stack.pop();
                 continue;
-            }
-            // Each frame retains the child iterator, so a small limit does not
-            // require collecting all siblings or walking the full subtree.
-            let mut stack = vec![(root, root.filtered_children(filter))];
-            while let Some((parent, children)) = stack.last_mut() {
-                let child = if self.reverse {
-                    children.next_back()
-                } else {
-                    children.next()
-                };
-                if let Some(child) = child {
-                    if !self.reverse && self.matches(child, window_focused) && found(child.id()) {
+            };
+            let result = common_filter_with_parent_result(&child, *parent_result);
+            match result {
+                FilterResult::ExcludeSubtree => {}
+                // Transparent nodes contribute children at the current exposed depth.
+                FilterResult::ExcludeNode => stack.push((child.children(), result, None)),
+                FilterResult::Include => {
+                    if !defer && emit(child) {
                         return;
                     }
-                    stack.push((child, child.filtered_children(filter)));
-                } else {
-                    if self.reverse && self.matches(*parent, window_focused) && found(parent.id()) {
-                        return;
+                    if self.traverse {
+                        stack.push((child.children(), result, defer.then_some(child)));
                     }
-                    stack.pop();
                 }
             }
         }
@@ -283,17 +357,25 @@ impl CollectionQuery {
 }
 
 impl PlatformNode {
+    pub(crate) fn reverse_collection_descendants(&self) -> Result<Vec<FullNodeId>> {
+        let query = CollectionQuery {
+            rule: CollectionMatchRule::default(),
+            interfaces: Vec::new(),
+            attributes: Vec::new(),
+            reverse: true,
+            limit: 0,
+            traverse: true,
+        };
+        self.collection_matches(&query)
+    }
+
     pub fn collection_matches(&self, query: &CollectionQuery) -> Result<Vec<FullNodeId>> {
         self.resolve_with_context(|node, tree, _| {
             let mut matches = Vec::new();
-            query.visit(
-                node.filtered_children(filter),
-                tree.state().focus_id().is_some(),
-                |id| {
-                    matches.push(id);
-                    matches.len() == query.limit
-                },
-            );
+            query.visit(node, false, tree.state().focus_id().is_some(), |id| {
+                matches.push(id);
+                matches.len() == query.limit
+            });
             Ok(matches)
         })
     }
@@ -313,14 +395,10 @@ impl PlatformRoot {
         } {
             let tree = context.read_tree();
             let state = tree.state();
-            query.visit(
-                std::iter::once(state.root()),
-                state.focus_id().is_some(),
-                |id| {
-                    matches.push((adapter_id, id));
-                    matches.len() == query.limit
-                },
-            );
+            query.visit(state.root(), true, state.focus_id().is_some(), |id| {
+                matches.push((adapter_id, id));
+                matches.len() == query.limit
+            });
             if matches.len() == query.limit && query.limit != 0 {
                 break;
             }
@@ -468,6 +546,202 @@ mod tests {
     }
 
     #[test]
+    fn match_modes_use_exposed_properties_and_handle_empty_criteria() {
+        let mut button = node(Role::Button, &[]);
+        button.add_action(accesskit::Action::Click);
+        button.set_html_id("A:B");
+        button.set_braille_label("Primary");
+        let mut checkbox = node(Role::CheckBox, &[]);
+        checkbox.set_toggled(accesskit::Toggled::False);
+        checkbox.set_html_id("other");
+        // Role descriptions cause AT-SPI to expose Extended instead of Button.
+        let mut heading = node(Role::Heading, &[]);
+        heading.set_level(1);
+        let mut described_button = node(Role::Button, &[]);
+        described_button.set_role_description("custom");
+        let adapter = adapter(update(
+            TreeId::ROOT,
+            vec![
+                (0, node(Role::Window, &[1, 2, 3, 4])),
+                (1, button),
+                (2, checkbox),
+                (3, heading),
+                (4, described_button),
+            ],
+        ));
+        let root = adapter.platform_node(adapter.root_id());
+        let ids: Vec<_> = root.map_children(|id| id).unwrap();
+        assert_eq!(
+            adapter
+                .platform_node(ids[2])
+                .attributes()
+                .unwrap()
+                .get("level")
+                .map(String::as_str),
+            Some("2"),
+        );
+        let checkable = crate::StateSet::from(State::Checkable).bits();
+        assert!(checkable >> 32 != 0);
+        let visible = crate::StateSet::from(State::Visible).bits();
+        let state_mask = checkable | visible;
+        let role_mask = words(&[AtspiRole::Button as usize, AtspiRole::Heading as usize]);
+        assert!(role_mask.len() > 2);
+
+        let cases = [
+            // For each mode: states, roles, attributes, and interfaces.
+            (MatchType::All, &[1][..], &[][..], &[0][..], &[0][..]),
+            (
+                MatchType::Any,
+                &[0, 1, 2, 3][..],
+                &[0, 2][..],
+                &[0][..],
+                &[0, 1, 2, 3][..],
+            ),
+            (MatchType::NA, &[][..], &[1, 3][..], &[1, 2, 3][..], &[][..]),
+            (MatchType::Empty, &[1][..], &[][..], &[0][..], &[0][..]),
+            (
+                MatchType::Invalid,
+                &[0, 1, 2, 3][..],
+                &[0, 1, 2, 3][..],
+                &[0, 1, 2, 3][..],
+                &[0, 1, 2, 3][..],
+            ),
+        ];
+        let run = |rule| {
+            let query = CollectionQuery::new(rule, SortOrder::Canonical, 20, true).unwrap();
+            root.collection_matches(&query).unwrap()
+        };
+        for (mode, states, roles, attributes, interfaces) in cases {
+            let criteria = [
+                (
+                    CollectionMatchRule {
+                        states: vec![state_mask as i32, (state_mask >> 32) as i32],
+                        states_match: mode,
+                        ..Default::default()
+                    },
+                    states,
+                ),
+                (
+                    CollectionMatchRule {
+                        roles: role_mask.clone(),
+                        roles_match: mode,
+                        ..Default::default()
+                    },
+                    roles,
+                ),
+                (
+                    CollectionMatchRule {
+                        attributes: HashMap::from([
+                            ("ID".into(), r"a\:b".into()),
+                            ("braillelabel".into(), "PRIMARY".into()),
+                        ]),
+                        attributes_match: mode,
+                        ..Default::default()
+                    },
+                    attributes,
+                ),
+                (
+                    CollectionMatchRule {
+                        interfaces: vec![
+                            "org.a11y.atspi.Accessible".into(),
+                            "ACTION(CLICK)".into(),
+                        ],
+                        interfaces_match: mode,
+                        ..Default::default()
+                    },
+                    interfaces,
+                ),
+            ];
+            for (rule, expected) in criteria {
+                let ids: Vec<_> = expected.iter().map(|index| ids[*index]).collect();
+                assert_eq!(run(rule.clone()), ids, "{rule:?}");
+            }
+
+            for (rule, expected) in [
+                (
+                    CollectionMatchRule {
+                        states_match: mode,
+                        ..Default::default()
+                    },
+                    if mode == MatchType::Empty {
+                        &[][..]
+                    } else {
+                        &ids[..]
+                    },
+                ),
+                (
+                    CollectionMatchRule {
+                        roles_match: mode,
+                        ..Default::default()
+                    },
+                    if mode == MatchType::Empty {
+                        &[][..]
+                    } else {
+                        &ids[..]
+                    },
+                ),
+                (
+                    CollectionMatchRule {
+                        attributes_match: mode,
+                        ..Default::default()
+                    },
+                    if mode == MatchType::Empty {
+                        &ids[3..]
+                    } else {
+                        &ids[..]
+                    },
+                ),
+                (
+                    CollectionMatchRule {
+                        interfaces_match: mode,
+                        ..Default::default()
+                    },
+                    if matches!(mode, MatchType::Empty | MatchType::Any) {
+                        &[][..]
+                    } else {
+                        &ids[..]
+                    },
+                ),
+            ] {
+                assert_eq!(run(rule.clone()), expected, "{rule:?}");
+            }
+        }
+        assert_eq!(
+            run(CollectionMatchRule {
+                attributes: HashMap::from([("id".into(), r"absent:a\:b".into())]),
+                attributes_match: MatchType::Any,
+                ..Default::default()
+            }),
+            ids[..1]
+        );
+        assert_eq!(
+            run(CollectionMatchRule {
+                roles: words(&[AtspiRole::Heading as usize]),
+                roles_match: MatchType::All,
+                attributes: HashMap::from([("level".into(), "2".into())]),
+                attributes_match: MatchType::All,
+                ..Default::default()
+            }),
+            ids[2..3],
+        );
+        assert!(
+            run(CollectionMatchRule {
+                interfaces: vec!["Action(press)".into()],
+                interfaces_match: MatchType::All,
+                ..Default::default()
+            })
+            .is_empty()
+        );
+        assert!(
+            run(CollectionMatchRule {
+                invert: true,
+                ..Default::default()
+            })
+            .is_empty()
+        );
+    }
+
+    #[test]
     fn supports_signed_words_and_empty_criteria() {
         let word = (1u32 << 31) as i32;
         let actual = |index| if index == 1 { word as u32 } else { 0 };
@@ -560,6 +834,141 @@ mod tests {
             adapter.platform_node(direct[1]).collection_matches(&query),
             Err(Error::Defunct)
         ));
+    }
+
+    #[test]
+    fn reparenting_preserves_identity_through_nested_grafts() {
+        let outer_id = TreeId(accesskit::Uuid::from_u128(1));
+        let inner_id = TreeId(accesskit::Uuid::from_u128(2));
+        let mut outer_graft = node(Role::GenericContainer, &[]);
+        outer_graft.set_tree_id(outer_id);
+        let mut inner_graft = node(Role::GenericContainer, &[]);
+        inner_graft.set_tree_id(inner_id);
+        let mut adapter = adapter(update(
+            TreeId::ROOT,
+            vec![
+                (0, node(Role::Window, &[1, 2])),
+                (1, node(Role::Group, &[3])),
+                (2, node(Role::Group, &[])),
+                (3, outer_graft),
+            ],
+        ));
+        adapter.update(update(
+            outer_id,
+            vec![(0, node(Role::Document, &[1])), (1, inner_graft)],
+        ));
+        adapter.update(update(inner_id, vec![(0, node(Role::Heading, &[]))]));
+
+        let root = adapter.platform_node(adapter.root_id());
+        let left = root.child_at_index(0).unwrap().unwrap();
+        let right = root.child_at_index(1).unwrap().unwrap();
+        let document = adapter
+            .platform_node(left)
+            .child_at_index(0)
+            .unwrap()
+            .unwrap();
+        let heading = adapter
+            .platform_node(document)
+            .child_at_index(0)
+            .unwrap()
+            .unwrap();
+        let query = CollectionQuery::new(
+            CollectionMatchRule::default(),
+            SortOrder::Canonical,
+            0,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            root.collection_matches(&query).unwrap(),
+            [left, document, heading, right]
+        );
+        assert_eq!(
+            adapter
+                .platform_node(left)
+                .collection_matches(&query)
+                .unwrap(),
+            [document, heading]
+        );
+        assert!(
+            adapter
+                .platform_node(heading)
+                .collection_matches(&query)
+                .unwrap()
+                .is_empty()
+        );
+
+        adapter.update(TreeUpdate {
+            tree: None,
+            ..update(
+                TreeId::ROOT,
+                vec![(1, node(Role::Group, &[])), (2, node(Role::Group, &[3]))],
+            )
+        });
+        assert_eq!(
+            root.collection_matches(&query).unwrap(),
+            [left, right, document, heading]
+        );
+        assert!(
+            adapter
+                .platform_node(left)
+                .collection_matches(&query)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            adapter
+                .platform_node(right)
+                .collection_matches(&query)
+                .unwrap(),
+            [document, heading]
+        );
+    }
+
+    #[test]
+    fn concurrent_queries_observe_complete_adapter_updates() {
+        let mut adapter = adapter(update(
+            TreeId::ROOT,
+            vec![(0, node(Role::Window, &[1])), (1, node(Role::Button, &[]))],
+        ));
+        let root = adapter.platform_root();
+        let window = adapter.platform_node(adapter.root_id());
+        let first = window.child_at_index(0).unwrap().unwrap();
+        let query = CollectionQuery::new(
+            CollectionMatchRule::default(),
+            SortOrder::Canonical,
+            0,
+            true,
+        )
+        .unwrap();
+        let window_ref = (adapter.id(), adapter.root_id());
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for i in 0..256 {
+                    let children: &[u64] = if i % 2 == 0 { &[1, 2] } else { &[1] };
+                    let mut changes = vec![(0, node(Role::Window, children))];
+                    if children.len() == 2 {
+                        changes.push((2, node(Role::Heading, &[])));
+                    }
+                    adapter.update(TreeUpdate {
+                        tree: None,
+                        ..update(TreeId::ROOT, changes)
+                    });
+                }
+            });
+            start.wait();
+            for _ in 0..256 {
+                let matches = root.collection_matches(&query).unwrap();
+                assert!(matches.len() == 2 || matches.len() == 3);
+                assert_eq!(matches[..2], [window_ref, (window_ref.0, first)]);
+                if let Some(extra) = matches.get(2) {
+                    assert_eq!(extra.0, window_ref.0);
+                    assert_ne!(extra.1, first);
+                }
+            }
+        });
     }
 
     #[test]
